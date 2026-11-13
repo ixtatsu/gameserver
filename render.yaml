@@ -1,0 +1,8 @@
+# Plano para Render (render.com): crea el servicio con estos datos automáticamente.
+services:
+  - type: web
+    name: puzzle-legends-online
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
