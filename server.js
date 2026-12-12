@@ -3,8 +3,11 @@
 // No conoce las reglas del juego: cada teléfono simula la partida y aquí solo se intercambian los movimientos.
 //
 // Protocolo (JSON, un objeto por mensaje WebSocket):
-//   cliente -> servidor   {"t":"find","mode":"pvp"|"coop"}       busca partida sola    -> {"t":"searching"} y, al encontrar a alguien,
+//   cliente -> servidor   {"t":"find","mode":"pvp"|"coop","boss":"MANTIS"}  busca partida sola (en COOP solo con quien eligió el mismo jefe)    -> {"t":"searching"} y, al encontrar a alguien,
 //                                                                {"t":"matched","role":"host"|"guest"} (el que llevaba más tiempo esperando es "host")
+//                         {"t":"find","mode":"ranked","token":"<ID token de Firebase>"}  busca partida de Ranking (ver rankedService.js)
+//                         {"t":"began"} / {"t":"result","w":"me"|"them"|"draw"} / {"t":"forfeit"} / {"t":"peerGoneAck"}   solo en Ranking: empezó, cómo terminó, abandono, "ya sé que el otro se fue"
+//   servidor -> cliente   {"t":"rankedResult","outcome":"win|loss|draw|abandon|disconnect|review|void","delta":25,"points":525}
 //                         {"t":"cancel"}                          deja de buscar
 //                         {"t":"create","mode":"pvp"|"coop"}     crea una sala con código (para jugar con un amigo) -> {"t":"created","code":"ABCD"}
 //                         {"t":"join","code":"ABCD","mode":"pvp"} entra en una sala      -> {"t":"joined"} (y al anfitrión {"t":"peer"})
@@ -14,6 +17,8 @@
 
 const http = require('http');
 const { WebSocketServer } = require('ws');
+const { createRankedService, TICK_MS } = require('./rankedService');
+const { FirebaseStore } = require('./store');
 
 const PORT = process.env.PORT || 8080;
 const ROOM_TTL_MS = 30 * 60 * 1000;     // una sala sin segundo jugador se borra a los 30 min
@@ -21,14 +26,17 @@ const MAX_MESSAGE_BYTES = 8 * 1024;
 const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // sin I ni O, para no confundirlas con 1 y 0
 
 const rooms = new Map(); // code -> { host, guest, mode, createdAt }
-const queues = { pvp: [], coop: [] }; // jugadores buscando partida, por modo (el primero de la cola es el que lleva más esperando)
+// Jugadores buscando partida, una cola por modo y, en COOP, por jefe elegido ("coop:MANTIS"): solo se empareja a quienes eligieron el mismo.
+// El primero de cada cola es el que lleva más esperando.
+const queues = new Map();
 
 const server = http.createServer((req, res) => {
   // Respuesta simple para que las plataformas de alojamiento comprueben que el servidor está vivo
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end(`Puzzle Legends online · salas abiertas: ${rooms.size}\n`);
 });
-const wss = new WebSocketServer({ server, maxPayload: MAX_MESSAGE_BYTES });
+// Sin compresión: los mensajes son diminutos y comprimirlos solo añade tiempo (y CPU) a cada reenvío
+const wss = new WebSocketServer({ server, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: false });
 
 function newCode() {
   for (let tries = 0; tries < 50; tries++) {
@@ -43,14 +51,38 @@ function send(ws, obj) {
   if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
 }
 
+// Ranking: solo disponible con Firebase configurado (FIREBASE_SERVICE_ACCOUNT y FIREBASE_DATABASE_URL), porque los puntos
+// solo se entregan cuando el servidor valida el resultado y lo guarda en Firebase.
+let rankedStore = null;
+try { rankedStore = FirebaseStore.fromEnv(); } catch (e) { console.error('Firebase no se pudo iniciar; el Ranking queda desactivado:', e.message); }
+if (!rankedStore) console.log('Ranking desactivado: faltan FIREBASE_SERVICE_ACCOUNT y FIREBASE_DATABASE_URL.');
+const ranked = createRankedService({
+  store: rankedStore,
+  send,
+  makeRoom: (host, guest) => {
+    const code = newCode() || ('R' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+    const room = { code, host, guest, mode: 'ranked', createdAt: Date.now() };
+    rooms.set(code, room);
+    host.room = room; guest.room = room;
+    return code;
+  },
+  ping: (ws) => { ws.pingAt = Date.now(); try { ws.ping(); } catch (_) {} },
+  rtt: (ws) => ws.rtt || 0,
+  log: (...a) => console.error('[ranking]', ...a),
+});
+setInterval(() => ranked.tick(), TICK_MS);
+
 function dequeue(ws) {
-  for (const q of Object.values(queues)) {
+  ranked.dequeue(ws);
+  for (const [key, q] of queues) {
     const i = q.indexOf(ws);
     if (i >= 0) q.splice(i, 1);
+    if (q.length === 0) queues.delete(key);
   }
 }
 
 function leave(ws) {
+  ranked.closed(ws); // en Ranking, irse de una partida en curso cuenta como derrota
   dequeue(ws);
   const room = ws.room;
   if (!room) return;
@@ -66,7 +98,7 @@ function leave(ws) {
 wss.on('connection', (ws) => {
   ws.isAlive = true;
   ws.room = null;
-  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('pong', () => { ws.isAlive = true; if (ws.pingAt) { const ms = Date.now() - ws.pingAt; ws.rtt = ws.rtt ? Math.round((ws.rtt * 3 + ms) / 4) : ms; ws.pingAt = 0; } });
 
   ws.on('message', (data, isBinary) => {
     if (isBinary) return;
@@ -74,11 +106,26 @@ wss.on('connection', (ws) => {
     try { msg = JSON.parse(data.toString()); } catch (_) { return; }
     if (!msg || typeof msg.t !== 'string') return;
 
+    if (msg.t === 'find' && msg.mode === 'ranked') {
+      if (ws.room) leave(ws);
+      dequeue(ws);
+      return ranked.find(ws, msg.token);
+    }
+
+    if (msg.t === 'began') return ranked.began(ws);
+    if (msg.t === 'result') return ranked.result(ws, msg.w);
+    if (msg.t === 'forfeit') return ranked.forfeit(ws);
+    if (msg.t === 'peerGoneAck') return ranked.ack(ws);
+
     if (msg.t === 'find') {
       if (ws.room) leave(ws);
       dequeue(ws);
       const mode = msg.mode === 'coop' ? 'coop' : 'pvp';
-      const queue = queues[mode];
+      // COOP: el jefe a vencer (nombre del personaje, solo letras y _); sin jefe (versiones antiguas de la app) va a la cola general
+      const boss = mode === 'coop' && /^[A-Za-z_]{1,24}$/.test(String(msg.boss || '')) ? String(msg.boss).toUpperCase() : '';
+      const key = boss ? `${mode}:${boss}` : mode;
+      if (!queues.has(key)) queues.set(key, []);
+      const queue = queues.get(key);
       // Se empareja con el que lleva más tiempo esperando (y sigue conectado)
       let other = null;
       while (queue.length) {
