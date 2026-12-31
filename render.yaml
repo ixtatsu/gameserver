@@ -5,11 +5,18 @@ services:
     runtime: node
     plan: free
     region: virginia   # la más cercana a Panamá; cámbiala si tus jugadores están en otro lugar
-    buildCommand: npm install
+    buildCommand: npm ci --omit=dev
     startCommand: node server.js
+    healthCheckPath: /readyz
     envVars:
       # Solo para el modo Ranking (los puntos se guardan en Firebase). Pega los valores en el panel de Render; no los subas al repositorio.
       - key: FIREBASE_DATABASE_URL     # p. ej. https://tu-proyecto-default-rtdb.firebaseio.com
         sync: false
       - key: FIREBASE_SERVICE_ACCOUNT  # el contenido completo del JSON de la cuenta de servicio
         sync: false
+      - key: APP_CHECK_MODE
+        value: "off"
+      - key: SOCIAL_API_ENABLED
+        value: "false"
+      - key: REQUIRE_RANKED
+        value: "false"

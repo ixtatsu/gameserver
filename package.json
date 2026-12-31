@@ -1,10 +1,11 @@
 {
   "name": "puzzle-legends-servidor-online",
   "version": "1.0.0",
-  "description": "Servidor de salas para los modos PVP y COOP online de Puzzle Legends (solo reenvía mensajes entre los dos jugadores).",
+  "description": "Servidor de salas para los modos PVP y COOP online de Puzzle Legends (solo reenv\u00eda mensajes entre los dos jugadores).",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
   },
   "engines": {
     "node": ">=18"

@@ -2,6 +2,8 @@
 // No sabe de WebSockets concretos: server.js le pasa cómo enviar mensajes y cómo crear la sala.
 const crypto = require('crypto');
 const R = require('./ranked');
+const { RULES_VERSION } = require('./rankedRewards');
+const { AccountQuota101 } = require('./protocol101');
 
 const TICK_MS = 1000;
 const PING_EVERY_MS = 5000;
@@ -26,24 +28,47 @@ function createRankedService(opts) {
   const active = new Map();   // id -> { match, sockets: {a, b} }
   const busyUids = new Set(); // cuentas buscando o jugando: una sola partida a la vez
   const history = new R.PairHistory();
+  const settling = new Set(); // prevent periodic repair from racing the live settlement
+  const pending = new Map(); // match id -> two uids remain busy until a persisted result is applied
+  const operations = new Set();
+  const searchQuota = opts.searchQuota || new AccountQuota101({ now });
+  let repairTask = null;
   let lastRepair = 0;
+  let repairHealthy = false;
+  let lastRepairSucceeded = 0;
+  let lastRepairFailed = 0;
+  let accepting = true;
 
   const available = () => !!store;
 
-  async function find(ws, token) {
+  async function find(ws, token, appCheckToken) {
     if (!store) return send(ws, { t: 'error', msg: 'El Ranking no está disponible por ahora.' });
+    if (!accepting) return send(ws, { t: 'error', msg: 'El servidor está en mantenimiento. Vuelve en unos momentos.' });
     if (ws.rankedBusy) return;
+    const generation = ws.searchGeneration101 = (ws.searchGeneration101 || 0) + 1;
+    const current = () => ws.searchGeneration101 === generation && !ws.closedByClient && accepting;
     ws.rankedBusy = true; // evita dos "find" a la vez mientras se verifica la cuenta
     let profile;
     try {
+      if (opts.verifyAppCheck) await opts.verifyAppCheck(appCheckToken);
+      if (!current()) return;
       const uid = await store.verifyToken(token);
+      if (!current()) return;
+      if (!searchQuota.take(uid)) {
+        send(ws, {t:'error', code:'rate', msg:'Has realizado muchas búsquedas. Espera un momento.'});
+        return;
+      }
+      await repair(); // replay persisted incomplete settlements before admitting another match
+      if (!current()) return;
       profile = await store.profile(uid);
     } catch (e) {
-      ws.rankedBusy = false;
-      return send(ws, { t: 'error', msg: 'No se pudo verificar tu cuenta. Inténtalo de nuevo.' });
+      if (current()) send(ws, { t: 'error', msg: 'No se pudo verificar tu cuenta. Inténtalo de nuevo.' });
+      return;
+    } finally {
+      // A cancelled request must not clear the busy state of a later request.
+      if (ws.searchGeneration101 === generation) ws.rankedBusy = false;
     }
-    ws.rankedBusy = false;
-    if (ws.closedByClient) return;
+    if (!current()) return;
     if (!profile) return send(ws, { t: 'error', msg: 'Tu cuenta todavía no está registrada. Espera unos segundos e inténtalo de nuevo.' });
     if (busyUids.has(profile.uid)) return send(ws, { t: 'error', msg: 'Ya tienes una búsqueda o partida de Ranking abierta.' });
     busyUids.add(profile.uid);
@@ -53,6 +78,8 @@ function createRankedService(opts) {
   }
 
   function dequeue(ws) {
+    ws.searchGeneration101 = (ws.searchGeneration101 || 0) + 1;
+    ws.rankedBusy = false;
     const e = waiting.get(ws);
     if (!e) return false;
     waiting.delete(ws);
@@ -68,7 +95,7 @@ function createRankedService(opts) {
       history.record(x.code, y.code, t);
       const id = `${t.toString(36).padStart(9, '0')}-${crypto.randomBytes(4).toString('hex')}`; // ordenable por fecha
       const match = new R.RankedMatch(id, { uid: x.uid, code: x.code, name: x.name, points: x.points }, { uid: y.uid, code: y.code, name: y.name, points: y.points }, t);
-      active.set(id, { match, sockets: { a: x.id, b: y.id } });
+      active.set(id, { match, sockets: { a: x.id, b: y.id }, started: new Set(), rewardStartedAt: null });
       x.id.rankedMatch = { id, side: 'a' }; y.id.rankedMatch = { id, side: 'b' };
       makeRoom(x.id, y.id);
       const view = (e) => ({ name: e.name, points: e.points, rank: R.rankOf(e.points).label });
@@ -83,7 +110,24 @@ function createRankedService(opts) {
     return a ? { a, side: info.side } : null;
   }
 
-  function began(ws) { const e = entry(ws); if (e) e.a.match.began(); }
+  function canReconnect(ws) {
+    const e=entry(ws);
+    return !!(e && e.a.sockets[e.side]===ws && e.a.started.size===2 && !e.a.match.settled);
+  }
+  function replaceSocket(old, replacement) {
+    const e=entry(old);
+    if(!e || e.a.sockets[e.side]!==old || e.a.match.settled) return false;
+    replacement.rankedMatch={...old.rankedMatch}; replacement.closedByClient=false;
+    e.a.sockets[e.side]=replacement; old.rankedMatch=null;
+    return true;
+  }
+
+  function began(ws) {
+    const e = entry(ws); if (!e) return;
+    e.a.match.began(); // retain V17 point rules
+    e.a.started.add(e.side);
+    if (e.a.started.size === 2 && e.a.rewardStartedAt === null) e.a.rewardStartedAt = now();
+  }
   function result(ws, w) {
     const e = entry(ws);
     if (!e) return;
@@ -115,10 +159,21 @@ function createRankedService(opts) {
   function conclude(a, outcome) {
     if (!outcome) return;
     active.delete(a.match.id);
-    busyUids.delete(a.match.a.uid); busyUids.delete(a.match.b.uid);
     for (const ws of [a.sockets.a, a.sockets.b]) if (ws) ws.rankedMatch = null;
-    if (outcome.kind === 'cancelled') return;
-    settle(a, outcome).catch((e) => log('settle', e.message));
+    if (outcome.kind === 'cancelled') { release(a.match.id, [a.match.a.uid, a.match.b.uid]); return; }
+    pending.set(a.match.id, [a.match.a.uid, a.match.b.uid]);
+    settling.add(a.match.id);
+    const operation = settle(a, outcome).then(() => release(a.match.id)).catch((e) => {
+      // a recorded but unapplied result is repaired later, with both accounts held
+      log('settle', e.message);
+      for (const side of ['a','b']) notify(a, side, { outcome: 'pending', delta: 0, points: side === 'a' ? a.match.a.points : a.match.b.points });
+    }).finally(() => { settling.delete(a.match.id); operations.delete(operation); });
+    operations.add(operation);
+  }
+
+  function release(id, fallback = []) {
+    for (const uid of pending.get(id) || fallback) busyUids.delete(uid);
+    pending.delete(id);
   }
 
   function notify(a, side, payload) {
@@ -129,12 +184,22 @@ function createRankedService(opts) {
   async function settle(a, outcome) {
     const m = a.match;
     const base = { match: m.id, a: m.a.code, b: m.b.code, at: now() };
+    // The reward clock starts only when both clients have begun. End at the first
+    // report/drop, not after its verification timeout: waiting cannot farm time.
+    const finishAt = Math.min(base.at, ...[m.firstClaimAt, m.drops.a, m.drops.b].filter(t => t > 0));
+    const elapsed = a.rewardStartedAt === null ? 0 : Math.max(0, finishAt - a.rewardStartedAt - (opts.pauseMs?.(a.sockets.a,finishAt) || 0));
     if (outcome.kind === 'review' || outcome.kind === 'void') {
       try { await store.recordMatch(m.id, { ...base, status: outcome.kind, reason: outcome.reason, applied: true }); } catch (e) { log('record', e.message); }
       for (const side of ['a', 'b']) notify(a, side, { outcome: outcome.kind, delta: 0, points: side === 'a' ? m.a.points : m.b.points });
       return;
     }
-    const data = { ...base, status: 'settled', names: { a: m.a.name, b: m.b.name }, result: outcome.result, deltas: { a: outcome.deltaA, b: outcome.deltaB }, reasons: { a: outcome.reasonA, b: outcome.reasonB }, applied: false };
+    const confirmed = !!(m.claims.a && m.claims.b);
+    const loser = outcome.result === 'a' ? 'b' : 'a';
+    const loserReason = loser === 'a' ? outcome.reasonA : outcome.reasonB;
+    const interrupted = outcome.result !== 'draw' && (['abandon','disconnect'].includes(loserReason) || (!!m.drops[loser] && !m.drops[outcome.result]));
+    const rewardKind = confirmed ? 'completed' : interrupted ? 'interrupted' : 'unconfirmed';
+    const rewardMeta = { version: RULES_VERSION, at: finishAt, elapsed, kind: rewardKind };
+    const data = { ...base, rewardMeta, status: 'settled', names: { a: m.a.name, b: m.b.name }, result: outcome.result, deltas: { a: outcome.deltaA, b: outcome.deltaB }, reasons: { a: outcome.reasonA, b: outcome.reasonB }, applied: false };
     let created;
     try {
       created = await store.recordMatch(m.id, data);
@@ -145,28 +210,58 @@ function createRankedService(opts) {
       return;
     }
     if (!created) return; // ya se había contado: una partida cuenta una sola vez
-    await applyBoth(m.id, data, (side, points) => notify(a, side, { outcome: outcome[side === 'a' ? 'reasonA' : 'reasonB'], delta: outcome[side === 'a' ? 'deltaA' : 'deltaB'], points }));
+    await applyBoth(m.id, data, (side, result) => notify(a, side, { matchId: m.id, outcome: outcome[side === 'a' ? 'reasonA' : 'reasonB'], delta: outcome[side === 'a' ? 'deltaA' : 'deltaB'], ...result }));
   }
 
   /** Suma los puntos a los dos jugadores (sin repetir si se reintenta) y marca la partida como aplicada. */
   async function applyBoth(id, data, onPoints) {
     const players = { a: data.a, b: data.b };
+    const results = {};
     for (const side of ['a', 'b']) {
-      const points = await store.applyPoints(players[side], (data.names && data.names[side]) || undefined, id, data.deltas[side]);
-      if (onPoints) onPoints(side, points);
+      const meta = data.rewardMeta ? { ...data.rewardMeta, outcome: data.reasons?.[side], opponent: players[side === 'a' ? 'b' : 'a'] } : undefined;
+      const result = await store.applyPoints(players[side], (data.names && data.names[side]) || undefined, id, data.deltas[side], meta);
+      results[side] = result;
     }
     await store.markApplied(id);
+    if (onPoints) for (const side of ['a','b']) onPoints(side, results[side]);
   }
 
   /** Si el servidor se cayó entre registrar una partida y entregar los puntos, se termina de entregar. */
   async function repair() {
-    for (const m of await store.unapplied()) {
-      log('reparando partida', m.id);
-      await applyBoth(m.id, m);
-    }
+    if (!store) return;
+    if (repairTask) return repairTask;
+    repairTask = (async () => {
+      for (const m of await store.unapplied()) {
+        if (settling.has(m.id)) continue;
+        settling.add(m.id);
+        try { log('reparando partida', m.id); await applyBoth(m.id, m); release(m.id); }
+        finally { settling.delete(m.id); }
+      }
+    })();
+    try { await repairTask; repairHealthy=true; lastRepairSucceeded=now(); }
+    catch (e) { repairHealthy=false; lastRepairFailed=now(); throw e; }
+    finally { repairTask = null; }
   }
 
-  return { available, find, dequeue, began, result, ack, forfeit, closed, tick, repair, _waiting: waiting, _active: active, _history: history, TICK_MS };
+  function drain() {
+    accepting=false;
+    for (const ws of [...waiting.keys()]) {
+      dequeue(ws); send(ws,{t:'error',code:'maintenance',msg:'El servidor está en mantenimiento. La búsqueda se ha cancelado.'});
+    }
+  }
+  async function voidActive(reason='maintenance') {
+    drain();
+    for (const a of [...active.values()]) conclude(a,{kind:'void',reason});
+    await Promise.allSettled([...operations]);
+  }
+  function health() {
+    return {available:!!store,ready:!!store&&repairHealthy&&accepting,accepting,
+      waiting:waiting.size,active:active.size,pending:pending.size,settling:operations.size,
+      lastRepairSucceeded,lastRepairFailed};
+  }
+
+  return { available, find, dequeue, began, result, ack, forfeit, closed, tick, repair, drain, voidActive, health,
+    canReconnect, replaceSocket, _waiting: waiting, _active: active, _history: history, TICK_MS };
 }
 
 module.exports = { createRankedService, TICK_MS };
