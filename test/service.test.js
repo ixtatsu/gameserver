@@ -83,8 +83,12 @@ test('victoria: los dos confirman y los puntos se guardan una sola vez (+25 / -1
   await flush(); await flush();
   assert.equal(env.store.players.get('CODEA').points, 1025);
   assert.equal(env.store.players.get('CODEB').points, 985);
-  assert.deepEqual(env.msgs(a, 'rankedResult')[0], { t: 'rankedResult', outcome: 'win', delta: 25, points: 1025 });
-  assert.deepEqual(env.msgs(b, 'rankedResult')[0], { t: 'rankedResult', outcome: 'loss', delta: -15, points: 985 });
+  assert.equal(env.msgs(a, 'rankedResult')[0].outcome, 'win');
+  assert.equal(env.msgs(a, 'rankedResult')[0].points, 1025);
+  assert.equal(env.msgs(a, 'rankedResult')[0].delta, 25);
+  assert.equal(env.msgs(b, 'rankedResult')[0].outcome, 'loss');
+  assert.equal(env.msgs(b, 'rankedResult')[0].points, 985);
+  assert.equal(env.msgs(b, 'rankedResult')[0].delta, -15);
   // repetir los avisos no suma otra vez
   env.svc.result(a, 'me'); env.svc.result(b, 'them'); await flush();
   assert.equal(env.store.players.get('CODEA').points, 1025);
@@ -197,4 +201,57 @@ test('la misma pareja no se repite más de dos veces por hora', async () => {
     else { env.svc.dequeue(a); env.svc.dequeue(b); }
   }
   assert.equal(met, 2);
+});
+
+test('recompensas se deciden en servidor y forman parte de la liquidación', async () => {
+  const env = setup();
+  const {a,b} = await startMatch(env, 1000, 1000);
+  env.advance(31_000);
+  env.svc.result(a,'me'); env.svc.result(b,'them');
+  await flush(); await flush();
+  const win = env.msgs(a,'rankedResult')[0], loss = env.msgs(b,'rankedResult')[0];
+  assert.equal(win.reward.gold, 140); assert.equal(win.reward.crystals, 2);
+  assert.equal(win.progress.totalGold, 140);
+  assert.equal(loss.reward.gold, 20);
+  assert.equal(win.progress.seasonWins,1);
+  assert.equal(loss.progress.seasonWins,0);
+});
+
+test('los 30s de confirmación no se cuentan como tiempo jugado', async () => {
+  const env = setup();
+  const {a,b} = await startMatch(env, 1000, 1000);
+  env.advance(5000); env.svc.result(b,'them');
+  env.advance(31_000); await flush(); await flush();
+  const win = env.msgs(a,'rankedResult')[0];
+  assert.equal(win.points,1025); assert.equal(win.reward.gold,0);
+});
+
+test('salida del rival después de 45s: solo premio reducido, sin misión ni cristal', async () => {
+  const env=setup(); const {a,b}=await startMatch(env);
+  env.advance(46_000); env.svc.forfeit(b); await flush(); await flush();
+  assert.equal(env.msgs(a,'rankedResult')[0].reward.gold,40);
+  assert.equal(env.msgs(b,'rankedResult')[0].reward.gold,0);
+  assert.equal(env.msgs(a,'rankedResult')[0].progress.seasonWins,0);
+});
+
+test('sin ambos avisos de comienzo no se dan monedas, aunque sí los puntos establecidos',async()=>{
+  const env=setup();
+  env.store.addAccount('ta','ua','CODEA','Ana',1000);env.store.addAccount('tb','ub','CODEB','Beto',1000);
+  const a=env.sock('a'),b=env.sock('b');await env.svc.find(a,'ta');await env.svc.find(b,'tb');env.svc.began(a);
+  env.advance(90_000);env.svc.result(a,'me');env.svc.result(b,'them');await flush();await flush();
+  assert.equal(env.msgs(a,'rankedResult')[0].reward.gold,0);
+});
+
+test('recuperación de un premio válido después de guardar al primer jugador no duplica monedas',async()=>{
+  const env=setup();const {a,b}=await startMatch(env,490,490);
+  env.advance(31000);
+  const original=env.store.applyPoints.bind(env.store);let calls=0;
+  env.store.applyPoints=async(...args)=>{if(calls++===1)throw Error('interrupción');return original(...args);};
+  env.svc.result(a,'me');env.svc.result(b,'them');await flush();await flush();
+  assert.equal(env.store.players.get('CODEA').progress.totalGold,340);
+  assert.equal(env.store.players.get('CODEA').progress.totalCrystals,7);
+  await env.svc.repair();await env.svc.repair();
+  assert.equal(env.store.players.get('CODEA').progress.totalGold,340);
+  assert.equal(env.store.players.get('CODEB').progress.totalGold,20);
+  assert.equal([...env.store.matches.values()][0].applied,true);
 });
